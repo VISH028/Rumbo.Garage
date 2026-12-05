@@ -2419,5 +2419,188 @@
         };
         };
     </script>
+    <script type="module">
+        // Puente automático entre tu app actual y Firestore (sin borrar tu lógica local)
+        const esperarFirebase = () => new Promise((resolve) => {
+        if (window.registrarUsuarioNube && window.crearPedidoNube && window.iniciarEscuchaAdmin) return resolve();
+        const iv = setInterval(() => {
+        if (window.registrarUsuarioNube && window.crearPedidoNube && window.iniciarEscuchaAdmin) {
+        clearInterval(iv);
+        resolve();
+        }
+        }, 100);
+        });
+
+        await esperarFirebase();
+
+        // 1. Sincronizar usuarios y pedidos desde Firestore en tiempo real
+        let nubePedidos = [];
+        let nubeUsuarios = [];
+        let escuchaActiva = false;
+
+        function mezclarDatosNube() {
+        // Volcar usuarios de la nube a tu objeto `users` local
+        nubeUsuarios.forEach((uNube) => {
+        const em = (uNube.correo || "").trim().toLowerCase();
+        if (!em) return;
+        if (!users[em]) {
+        users[em] = {
+        name: uNube.nombre || em,
+        pw: "",
+        city: uNube.ciudad || "",
+        phone: uNube.telefono || "",
+        tipo: uNube.tipoCliente === "B2B" ? "Mayorista" : "Cliente",
+        joined: uNube.actualizadoEn?.toMillis ? uNube.actualizadoEn.toMillis() : Date.now(),
+        orders: [],
+        tickets: [],
+        fav: [],
+        logins: []
+        };
+        } else {
+        users[em].name = uNube.nombre || users[em].name;
+        users[em].phone = uNube.telefono || users[em].phone;
+        if (uNube.tipoCliente) {
+        users[em].tipo = uNube.tipoCliente === "B2B" ? "Mayorista" : "Cliente";
+        }
+        }
+        });
+
+        // Volcar pedidos de la nube al usuario correspondiente (o a un contenedor general si no está logueado)
+        nubePedidos.forEach((pNube) => {
+        const em = (pNube.clienteCorreo || "invitado@rumbo.garage").trim().toLowerCase();
+        if (!users[em]) {
+        users[em] = {
+        name: pNube.clienteNombre || em,
+        pw: "",
+        city: "",
+        phone: "",
+        tipo: pNube.tipoCliente === "B2B" ? "Mayorista" : "Cliente",
+        joined: Date.now(),
+        orders: [],
+        tickets: [],
+        fav: [],
+        logins: []
+        };
+        }
+        const folio = pNube.folioLocal || ("NUBE-" + pNube.id.slice(0, 6).toUpperCase());
+        const existente = users[em].orders.find((o) => o.nubeId === pNube.id || o.id === folio);
+        const estadoNum = pNube.estado === "Pagado" ? 1 : 0;
+        const ts = pNube.creadoEn?.toMillis ? pNube.creadoEn.toMillis() : Date.now();
+
+        if (!existente) {
+        users[em].orders.unshift({
+        id: folio,
+        nubeId: pNube.id,
+        fecha: new Date(ts).toLocaleString("es-MX"),
+        ts,
+        items: Array.isArray(pNube.items) ? pNube.items : [],
+        sub: Number(pNube.total || 0),
+        disc: 0,
+        ship: 0,
+        tot: Number(pNube.total || 0),
+        env: "Nube",
+        pago: "Firestore",
+        st: estadoNum,
+        tipo: pNube.tipoCliente || "B2C",
+        fac: null,
+        ret: []
+        });
+        } else {
+        existente.nubeId = pNube.id;
+        existente.st = estadoNum;
+        if (Array.isArray(pNube.items) && pNube.items.length) existente.items = pNube.items;
+        if (pNube.total != null) existente.tot = Number(pNube.total);
+        }
+        });
+
+        save();
+        if (view === "admin" || view === "orders") {
+        render();
+        }
+        }
+
+        function asegurarEscuchaNube() {
+        if (escuchaActiva) return;
+        escuchaActiva = true;
+        window.iniciarEscuchaAdmin({
+        onPedidos: (lista) => {
+        nubePedidos = lista;
+        mezclarDatosNube();
+        },
+        onUsuarios: (lista) => {
+        nubeUsuarios = lista;
+        mezclarDatosNube();
+        }
+        });
+        }
+
+        // Arrancar escucha en cuanto cargue la página para que Admin y cuentas estén al día
+        asegurarEscuchaNube();
+
+        // 2. Enganchar registro de usuario (`reg`) para enviarlo también a Firestore
+        const regOriginal = window.reg;
+        window.reg = function () {
+        const nombreTmp = (F.rn || "").trim();
+        const correoTmp = (F.re || "").trim().toLowerCase();
+        const res = regOriginal.apply(this, arguments);
+        if (nombreTmp.length >= 3 && emailOk(correoTmp)) {
+        window.registrarUsuarioNube({
+        nombre: nombreTmp,
+        correo: correoTmp,
+        telefono: "",
+        tipoCliente: "B2C"
+        }).catch((err) => console.error("Error subiendo usuario a Firestore:", err));
+        }
+        return res;
+        };
+
+        // 3. Enganchar creación de pedido (`confirmOrder`) para subirlo también a Firestore
+        const confirmOrderOriginal = window.confirmOrder;
+        window.confirmOrder = function () {
+        const correoActual = me || (F.cm || "").trim().toLowerCase() || "cliente@rumbo.garage";
+        const nombreActual = (me && users[me] && users[me].name) || F.nom || correoActual.split("@")[0];
+        const itemsSnapshot = Object.keys(cart).map((k) => {
+        const x = pk(k);
+        return { id: x.p.id, q: cart[k], p: x.price, sel: x.sel, o: x.txt, n: x.p.n, sku: x.p.sku, c: x.p.cost };
+        });
+        const totalSnapshot = totals().tot;
+        const tipoSnapshot = isMay() ? "B2B" : "B2C";
+
+        const res = confirmOrderOriginal.apply(this, arguments);
+
+        if (itemsSnapshot.length > 0 && correoActual) {
+        setTimeout(() => {
+        const ultimoPedido = (users[correoActual]?.orders || [])[0];
+        window.crearPedidoNube({
+        clienteNombre: nombreActual,
+        clienteCorreo: correoActual,
+        tipoCliente: tipoSnapshot,
+        items: itemsSnapshot,
+        total: totalSnapshot,
+        ...(ultimoPedido ? { folioLocal: ultimoPedido.id } : {})
+        }).then((docId) => {
+        if (ultimoPedido) {
+        ultimoPedido.nubeId = docId;
+        save();
+        }
+        }).catch((err) => console.error("Error subiendo pedido a Firestore:", err));
+        }, 1200);
+        }
+        return res;
+        };
+
+        // 4. Enganchar cambio de estado en Admin (`setSt`) para confirmar pago en Firestore
+        const setStOriginal = window.setSt;
+        window.setSt = function (id, v) {
+        const res = setStOriginal.apply(this, arguments);
+        if (+v >= 1 && +v < 4) {
+        const f = findOrder(id);
+        if (f && f.o && f.o.nubeId) {
+        window.confirmarPagoNube(f.o.nubeId).catch((err) => console.error("Error confirmando pago en Firestore:", err));
+        }
+        }
+        return res;
+        };
+    </script>
 </body>
 </html>
